@@ -51,6 +51,30 @@ class RetryAfterTests(unittest.TestCase):
         self.assertNotIsInstance(ctx.exception, logic.YHTRateLimitError)
 
 
+class ErrorDetailTests(unittest.TestCase):
+    def test_error_includes_endpoint_and_tcdd_body(self):
+        client = logic.TCDDClient.__new__(logic.TCDDClient)
+        resp = logic._BrowserResponse(400, {"code": 123, "message": "Koltuk dolu"})
+        with self.assertRaises(logic.YHTError) as ctx:
+            client._raise_for_tcdd(resp, "seat-maps/load-by-train-id")
+        text = str(ctx.exception)
+        self.assertIn("seat-maps/load-by-train-id", text)
+        self.assertIn("400", text)
+        self.assertIn("Koltuk dolu", text)
+
+    def test_unparseable_body_does_not_break_the_error(self):
+        class Resp:
+            status_code = 500
+            headers = {}
+
+            def json(self):
+                raise ValueError("not json")
+
+        client = logic.TCDDClient.__new__(logic.TCDDClient)
+        with self.assertRaises(logic.YHTError):
+            client._raise_for_tcdd(Resp(), "x")
+
+
 class BackoffTests(unittest.TestCase):
     def test_error_backoff_grows_and_is_capped(self):
         with mock.patch.object(worker, "_jittered", side_effect=lambda v, *_: v):
@@ -296,6 +320,202 @@ class PageDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("unavailable", text)
 
 
+_WAGON = {
+    "availableSeatCount": 1,
+    "trainCarId": 7,
+    "seatMapTemplate": {"seatMaps": [{"seatNumber": "1A"}]},
+    "allocationSeats": [],
+}
+
+
+class HoldSeatFlowTests(unittest.IsolatedAsyncioTestCase):
+    def _client(self, responses, trains=(5,)):
+        client = logic.TCDDClient.__new__(logic.TCDDClient)
+        client.get_station_id = mock.AsyncMock(side_effect=[1, 2])
+        events = []
+        payloads = []
+        counter = {"n": 0}
+
+        async def search(**_):
+            events.append("search")
+            counter["n"] += 1
+            return [
+                logic.TrainAvailability(
+                    train_id=t,
+                    departure_time=datetime(2030, 1, 1),
+                    economy_available=1,
+                    business_available=0,
+                    search_token=f"tok{counter['n']}",
+                )
+                for t in trains
+            ]
+
+        client._search_availability = search
+
+        async def post(path, payload, **_):
+            events.append(path)
+            payloads.append((path, dict(payload)))
+            return responses.pop(0)
+
+        transport = logic._BrowserTransport()
+        transport.post_tms = post
+        return client, transport, events, payloads
+
+    def _ok_responses(self):
+        return [
+            logic._BrowserResponse(200, {"seatMaps": [_WAGON]}),
+            logic._BrowserResponse(200, {"allocationId": "abc"}),
+        ]
+
+    async def _hold(self, client, transport):
+        with mock.patch.object(logic, "_browser_transport", transport):
+            return await client.hold_seat(
+                train_id=5, from_station="A", to_station="B", travel_date=date(2030, 1, 1)
+            )
+
+    async def test_search_runs_right_before_the_seat_map(self):
+        client, transport, events, _ = self._client(self._ok_responses())
+        result = await self._hold(client, transport)
+        self.assertEqual(
+            events,
+            ["search", "/seat-maps/load-by-train-id", "/inventory/select-seat"],
+        )
+        self.assertEqual(result["allocation_id"], "abc")
+        self.assertEqual(result["seat_number"], "1A")
+
+    async def test_seat_map_request_carries_the_fresh_search_token(self):
+        client, transport, _, payloads = self._client(self._ok_responses())
+        await self._hold(client, transport)
+        path, body = payloads[0]
+        self.assertEqual(path, "/seat-maps/load-by-train-id")
+        self.assertEqual(body["searchToken"], "tok1")
+        self.assertEqual(body["trainId"], 5)
+
+    async def test_code_600_triggers_one_new_search_with_a_new_token(self):
+        lost = logic._BrowserResponse(
+            400, {"code": 600, "message": "Koltuk bilgisi için önce sefer araması yapılmalıdır."}
+        )
+        client, transport, events, payloads = self._client(
+            [lost] + self._ok_responses()
+        )
+        result = await self._hold(client, transport)
+        self.assertEqual(
+            events,
+            [
+                "search",
+                "/seat-maps/load-by-train-id",
+                "search",
+                "/seat-maps/load-by-train-id",
+                "/inventory/select-seat",
+            ],
+        )
+        self.assertEqual(payloads[0][1]["searchToken"], "tok1")
+        self.assertEqual(payloads[1][1]["searchToken"], "tok2")
+        self.assertEqual(result["allocation_id"], "abc")
+
+    async def test_persistent_code_600_still_fails_with_the_tcdd_message(self):
+        lost = {"code": 600, "message": "önce sefer araması"}
+        client, transport, events, _ = self._client(
+            [logic._BrowserResponse(400, lost), logic._BrowserResponse(400, lost)]
+        )
+        with self.assertRaises(logic.YHTError) as ctx:
+            await self._hold(client, transport)
+        self.assertIn("önce sefer araması", str(ctx.exception))
+        self.assertNotIn("/inventory/select-seat", events)
+
+    async def test_other_400_is_not_retried(self):
+        other = logic._BrowserResponse(400, {"code": 999, "message": "başka"})
+        client, transport, events, _ = self._client([other])
+        with self.assertRaises(logic.YHTError):
+            await self._hold(client, transport)
+        self.assertEqual(events.count("search"), 1)
+
+    async def test_train_missing_from_fresh_search_fails_before_any_seat_request(self):
+        client, transport, events, _ = self._client([], trains=(99,))
+        with self.assertRaises(logic.YHTError) as ctx:
+            await self._hold(client, transport)
+        self.assertIn("bulunamadı", str(ctx.exception))
+        self.assertEqual(events, ["search"])
+
+    async def test_search_result_exposes_the_search_token(self):
+        client = logic.TCDDClient.__new__(logic.TCDDClient)
+        client.get_station_id = mock.AsyncMock(side_effect=[1, 2])
+        client._extract_departure_time = lambda *_: datetime(2030, 1, 1, 10, 0)
+        data = {
+            "searchToken": "abc123",
+            "trainLegs": [
+                {
+                    "trainAvailabilities": [
+                        {
+                            "trains": [
+                                {
+                                    "type": "YHT",
+                                    "id": 5,
+                                    "cabinClassAvailabilities": [
+                                        {"cabinClass": {"code": "Y1"}, "availabilityCount": 3}
+                                    ],
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }
+        transport = logic._BrowserTransport()
+        transport.post_tms = mock.AsyncMock(
+            return_value=logic._BrowserResponse(200, data)
+        )
+        with mock.patch.object(logic, "_browser_transport", transport):
+            result = await client.fetch_availability(
+                from_station="A", to_station="B", travel_date=date(2030, 1, 1)
+            )
+        self.assertEqual(result[0].search_token, "abc123")
+        self.assertEqual(result[0].economy_available, 3)
+
+    async def test_train_level_search_token_wins_over_top_level(self):
+        client = logic.TCDDClient.__new__(logic.TCDDClient)
+        client.get_station_id = mock.AsyncMock(side_effect=[1, 2])
+        client._extract_departure_time = lambda *_: datetime(2030, 1, 1, 10, 0)
+        data = {
+            "searchToken": "top",
+            "trainLegs": [
+                {
+                    "trainAvailabilities": [
+                        {"trains": [{"type": "YHT", "id": 5, "searchToken": "own"}]},
+                        {"trains": [{"type": "YHT", "id": 6}]},
+                    ]
+                }
+            ],
+        }
+        transport = logic._BrowserTransport()
+        transport.post_tms = mock.AsyncMock(
+            return_value=logic._BrowserResponse(200, data)
+        )
+        with mock.patch.object(logic, "_browser_transport", transport):
+            result = await client.fetch_availability(
+                from_station="A", to_station="B", travel_date=date(2030, 1, 1)
+            )
+        self.assertEqual([r.search_token for r in result], ["own", "top"])
+
+    async def test_polls_cannot_interleave_with_a_hold(self):
+        transport = logic._BrowserTransport()
+        order = []
+
+        async def hold():
+            async with transport.flow():
+                order.append("hold-start")
+                await asyncio.sleep(0.05)
+                order.append("hold-end")
+
+        async def poll():
+            await asyncio.sleep(0.01)
+            async with transport.flow():
+                order.append("poll")
+
+        await asyncio.gather(hold(), poll())
+        self.assertEqual(order, ["hold-start", "hold-end", "poll"])
+
+
 class _StopLoop(Exception):
     pass
 
@@ -332,6 +552,7 @@ class _Availability:
     train_id = 5
     economy_available = 1
     business_available = 0
+    search_token = "tok"
 
 
 def _real_failures(fail_mock):
