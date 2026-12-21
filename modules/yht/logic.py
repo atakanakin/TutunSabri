@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import re
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -82,6 +83,11 @@ _CLEANUP_STEP_TIMEOUT_SECONDS = 5.0
 # documented by TCDD, so extend this set only from real responses.
 _EMPTY_AVAILABILITY_CODES = frozenset({604, 12511})
 
+# TCDD answers HTTP 400 with this code ("Koltuk bilgisi için önce sefer araması
+# yapılmalıdır") when a seat map is requested without a preceding train search
+# in the same session.
+_SEARCH_REQUIRED_CODE = 600
+
 
 class YHTError(Exception):
     pass
@@ -143,6 +149,27 @@ class _BrowserTransport:
         self._lock: Optional[asyncio.Lock] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._closed = False
+        self._flow_lock: Optional[asyncio.Lock] = None
+        self._flow_loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def _get_flow_lock(self) -> asyncio.Lock:
+        current_loop = asyncio.get_running_loop()
+        if self._flow_lock is None or self._flow_loop is not current_loop:
+            self._flow_lock = asyncio.Lock()
+            self._flow_loop = current_loop
+        return self._flow_lock
+
+    @asynccontextmanager
+    async def flow(self):
+        """Serialise a multi-request sequence against other callers.
+
+        TCDD keeps the last train search as server-side state of the browser
+        session, and seat maps only work right after a search. Without this,
+        another task's search (or any request in between) could invalidate that
+        state mid-sequence. Take this lock *outside* ``post_tms``.
+        """
+        async with self._get_flow_lock():
+            yield
 
     def _get_lock(self) -> asyncio.Lock:
         current_loop = asyncio.get_running_loop()
@@ -365,6 +392,9 @@ class TrainAvailability:
     departure_time: datetime
     economy_available: int
     business_available: int
+    # Issued by TCDD per train in a search result. The seat map endpoint needs it
+    # as proof that a search happened (without it: error code 600).
+    search_token: Optional[str] = None
 
     @property
     def has_availability(self) -> bool:
@@ -412,7 +442,7 @@ class TCDDClient:
 
     async def refresh_station_cache(self) -> dict[str, int]:
         response = await self._session.get(yht_settings.station_base_url, headers=self._base_headers)
-        self._raise_for_tcdd(response)
+        self._raise_for_tcdd(response, "station-list")
         payload = response.json()
         station_map = {}
         city_map = {}
@@ -507,6 +537,21 @@ class TCDDClient:
         to_station: str,
         travel_date: date,
     ) -> list[TrainAvailability]:
+        async with _browser_transport.flow():
+            return await self._search_availability(
+                from_station=from_station,
+                to_station=to_station,
+                travel_date=travel_date,
+            )
+
+    async def _search_availability(
+        self,
+        *,
+        from_station: str,
+        to_station: str,
+        travel_date: date,
+    ) -> list[TrainAvailability]:
+        """The train search itself. Callers must hold ``_browser_transport.flow()``."""
         departure_station_id = await self.get_station_id(from_station)
         arrival_station_id = await self.get_station_id(to_station)
         payload = {
@@ -534,9 +579,12 @@ class TCDDClient:
             and data.get("code") in _EMPTY_AVAILABILITY_CODES
         ):
             return []
-        self._raise_for_tcdd(response)
+        self._raise_for_tcdd(response, "train-availability")
         if not isinstance(data, dict):
             return []
+        # The token lives at the top level of the search response; the TCDD web
+        # app copies it onto every train before using it for the seat map.
+        search_token = data.get("searchToken")
         availabilities: list[TrainAvailability] = []
         for item in data.get("trainLegs", [{}])[0].get("trainAvailabilities", []):
             trains = item.get("trains") or []
@@ -566,6 +614,7 @@ class TCDDClient:
                     departure_time=departure_time,
                     economy_available=economy_available,
                     business_available=business_available,
+                    search_token=train.get("searchToken") or search_token,
                 ),
             )
         return availabilities
@@ -576,6 +625,31 @@ class TCDDClient:
         train_id: int,
         from_station: str,
         to_station: str,
+        travel_date: Optional[date] = None,
+        search_token: Optional[str] = None,
+    ) -> Dict[str, object]:
+        # TCDD only serves a seat map for a train together with the searchToken
+        # from a search result (error code 600 otherwise). So the whole hold runs
+        # as one serialised flow that starts with a fresh search, whose token is
+        # used for the seat map. ``search_token`` is only a fallback when no
+        # ``travel_date`` is given to search again.
+        async with _browser_transport.flow():
+            return await self._hold_seat_in_flow(
+                train_id=train_id,
+                from_station=from_station,
+                to_station=to_station,
+                travel_date=travel_date,
+                search_token=search_token,
+            )
+
+    async def _hold_seat_in_flow(
+        self,
+        *,
+        train_id: int,
+        from_station: str,
+        to_station: str,
+        travel_date: Optional[date],
+        search_token: Optional[str],
     ) -> Dict[str, object]:
         departure_station_id = await self.get_station_id(from_station)
         arrival_station_id = await self.get_station_id(to_station)
@@ -585,10 +659,45 @@ class TCDDClient:
             "trainId": train_id,
             "legIndex": 0,
         }
-        response = await _browser_transport.post_tms(
-            "/seat-maps/load-by-train-id", payload, idempotent=True
-        )
-        self._raise_for_tcdd(response)
+
+        async def search_token_from_fresh_search() -> Optional[str]:
+            availabilities = await self._search_availability(
+                from_station=from_station,
+                to_station=to_station,
+                travel_date=travel_date,
+            )
+            match = next((a for a in availabilities if a.train_id == train_id), None)
+            if match is None:
+                raise YHTError("Seçili sefer güncel aramada bulunamadı.")
+            return match.search_token
+
+        async def load_seat_map(token: Optional[str]):
+            body = dict(payload)
+            if token:
+                body["searchToken"] = token
+            else:
+                logger.warning(
+                    "No searchToken for train %s; TCDD will likely refuse the seat map",
+                    train_id,
+                )
+            return await _browser_transport.post_tms(
+                "/seat-maps/load-by-train-id", body, idempotent=True
+            )
+
+        token = search_token
+        if travel_date is not None:
+            token = await search_token_from_fresh_search() or token
+        response = await load_seat_map(token)
+        if (
+            travel_date is not None
+            and response.status_code == 400
+            and self._error_code(response) == _SEARCH_REQUIRED_CODE
+        ):
+            # Token rejected (expired / session recycled): search once more and
+            # retry with the new token.
+            token = await search_token_from_fresh_search() or token
+            response = await load_seat_map(token)
+        self._raise_for_tcdd(response, "seat-maps/load-by-train-id")
         wagon = self._select_wagon_with_empty_seat(response.json().get("seatMaps", []))
         if wagon is None:
             raise YHTError("Seat availability changed before hold operation completed.")
@@ -604,7 +713,7 @@ class TCDDClient:
             "fareFamilyId": 0,
         }
         response = await _browser_transport.post_tms("/inventory/select-seat", reserve_payload)
-        self._raise_for_tcdd(response)
+        self._raise_for_tcdd(response, "inventory/select-seat")
         reserve_data = response.json()
         return {
             "train_id": train_id,
@@ -627,7 +736,7 @@ class TCDDClient:
             "seatNumber": seat_number,
         }
         response = await _browser_transport.post_tms("/inventory/release-seat", payload)
-        self._raise_for_tcdd(response)
+        self._raise_for_tcdd(response, "inventory/release-seat")
 
     async def check_specific_departure(
         self,
@@ -698,19 +807,53 @@ class TCDDClient:
                 }
         return None
 
-    def _raise_for_tcdd(self, response) -> None:
+    @staticmethod
+    def _error_code(response) -> Optional[int]:
+        try:
+            body = response.json()
+        except Exception:
+            return None
+        code = body.get("code") if isinstance(body, dict) else None
+        return code if isinstance(code, int) else None
+
+    @staticmethod
+    def _error_detail(response) -> str:
+        """Short, single-line summary of TCDD's error body (code/message)."""
+        try:
+            body = response.json()
+        except Exception:
+            body = getattr(response, "text", None)
+        if body is None:
+            return ""
+        if isinstance(body, dict):
+            parts = [
+                f"{key}={body[key]!r}"
+                for key in ("code", "message", "errorMessage", "error", "detail")
+                if body.get(key) not in (None, "")
+            ]
+            text = ", ".join(parts) if parts else json.dumps(body, ensure_ascii=False)
+        else:
+            text = str(body)
+        return " ".join(text.split())[:300]
+
+    def _raise_for_tcdd(self, response, endpoint: str = "") -> None:
         status = response.status_code
         if status < 400:
             return
+        where = f" [{endpoint}]" if endpoint else ""
+        detail = self._error_detail(response)
+        suffix = f" Yanıt: {detail}" if detail else ""
+        if status not in (429, 503):
+            logger.warning("TCDD%s returned HTTP %s: %s", where, status, detail or "-")
         # Treat throttling / temporary unavailability separately so the caller can
         # back off politely instead of burning its error budget and quitting.
         if status in (429, 503):
             raise YHTRateLimitError(
-                f"TCDD isteği sınırlandırıldı. HTTP durum kodu: {status}",
+                f"TCDD isteği sınırlandırıldı{where}. HTTP durum kodu: {status}",
                 retry_after=self._parse_retry_after(response),
             )
         raise YHTError(
-            f"TCDD isteği başarısız oldu. HTTP durum kodu: {status}"
+            f"TCDD isteği başarısız oldu{where}. HTTP durum kodu: {status}.{suffix}"
         )
 
     @staticmethod

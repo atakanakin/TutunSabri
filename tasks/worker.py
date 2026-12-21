@@ -474,6 +474,8 @@ async def monitor_yht_task(task_id: str) -> None:
                                     train_id=availability.train_id,
                                     from_station=task.from_station,
                                     to_station=task.to_station,
+                                    travel_date=task.travel_date,
+                                    search_token=availability.search_token,
                                 )
                                 hold_error_count = 0
                                 rate_limited_since = None
